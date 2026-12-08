@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "599211681030",
+    "project_id": "hafaf-799a5",
+    "storage_bucket": "hafaf-799a5.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:599211681030:android:63288c7915613a1587aa87",
+        "android_client_info": {
+          "package_name": "dz.dourak.dourak"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDlJwr9oacIxhoGbQNAiamTOB1Zczlpfnk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
