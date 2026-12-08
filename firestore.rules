@@ -1,0 +1,133 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function approvedBarber() {
+      return signedIn() && me().role == 'barber' && me().barberStatus == 'approved';
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'phone', 'role', 'barberStatus', 'lang', 'createdAt'])
+        && request.resource.data.role in ['customer', 'barber']
+        && request.resource.data.phone == request.auth.token.phone_number
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 60
+        && (
+          (request.resource.data.role == 'customer' && !('barberStatus' in request.resource.data))
+          || (request.resource.data.role == 'barber' && request.resource.data.barberStatus == 'pending')
+        );
+      allow update: if signedIn() && request.auth.uid == uid
+        && changed().hasOnly(['name', 'lang', 'fcmToken', 'photoUrl']);
+    }
+
+    function ratingBump(shopId) {
+      let n = request.resource.data;
+      let o = resource.data;
+      let rp = /databases/$(database)/documents/shops/$(shopId)/reviews/$(n.lastReviewId);
+      return changed().hasOnly(['ratingSum', 'ratingCount', 'lastReviewId'])
+        && n.ratingCount == o.ratingCount + 1
+        && !exists(rp) && existsAfter(rp)
+        && getAfter(rp).data.customerId == request.auth.uid
+        && n.ratingSum == o.ratingSum + getAfter(rp).data.rating;
+    }
+
+    match /shops/{shopId} {
+      allow read: if signedIn();
+      allow create: if approvedBarber() && request.auth.uid == shopId
+        && request.resource.data.ownerId == shopId
+        && request.resource.data.ratingSum == 0 && request.resource.data.ratingCount == 0;
+      allow update: if signedIn() && (
+        (approvedBarber() && request.auth.uid == shopId
+          && !changed().hasAny(['ownerId', 'ratingSum', 'ratingCount', 'lastReviewId', 'createdAt']))
+        || ratingBump(shopId));
+      match /services/{id} {
+        allow read: if signedIn();
+        allow write: if approvedBarber() && request.auth.uid == shopId
+          && (request.method == 'delete' || (request.resource.data.price is int && request.resource.data.price > 0
+              && request.resource.data.duration is int && request.resource.data.duration >= 15 && request.resource.data.duration <= 120));
+      }
+      match /staff/{id} {
+        allow read: if signedIn();
+        allow write: if approvedBarber() && request.auth.uid == shopId;
+      }
+      match /reviews/{apptId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['customerId', 'customerName', 'rating', 'comment', 'createdAt'])
+          && request.resource.data.customerId == request.auth.uid
+          && request.resource.data.rating is int
+          && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+          && get(/databases/$(database)/documents/appointments/$(apptId)).data.customerId == request.auth.uid
+          && get(/databases/$(database)/documents/appointments/$(apptId)).data.shopId == shopId
+          && get(/databases/$(database)/documents/appointments/$(apptId)).data.status == 'completed';
+      }
+    }
+
+    function cellId(a, i) { return a.staffId + '_' + a.date + '_' + string(a.startMin + i * a.step); }
+    function lockNew(a, i) {
+      return a.cells <= i
+        || (!exists(/databases/$(database)/documents/slotLocks/$(cellId(a, i)))
+            && existsAfter(/databases/$(database)/documents/slotLocks/$(cellId(a, i))));
+    }
+    function allLocksNew(a) { return lockNew(a, 0) && lockNew(a, 1) && lockNew(a, 2) && lockNew(a, 3); }
+    function canBook(a) {
+      let shop = get(/databases/$(database)/documents/shops/$(a.shopId)).data;
+      let svc = get(/databases/$(database)/documents/shops/$(a.shopId)/services/$(a.serviceId)).data;
+      return a.customerId == request.auth.uid
+        && a.ownerId == shop.ownerId
+        && exists(/databases/$(database)/documents/shops/$(a.shopId)/staff/$(a.staffId))
+        && a.status == (shop.get('autoAccept', false) ? 'confirmed' : 'pending')
+        && a.reviewed == false
+        && a.priceDzd == svc.price && a.durationMin == svc.duration
+        && a.step == shop.get('slotStep', 30)
+        && a.cells >= 1 && a.cells <= 4
+        && a.cells * a.step >= a.durationMin && (a.cells - 1) * a.step < a.durationMin
+        && a.endMin == a.startMin + a.durationMin
+        && a.startAt > request.time
+        && allLocksNew(a);
+    }
+
+    match /appointments/{id} {
+      allow read: if signedIn() && (resource.data.customerId == request.auth.uid || resource.data.ownerId == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['shopId', 'shopName', 'ownerId', 'staffId', 'staffName',
+            'customerId', 'customerName', 'customerPhone', 'serviceId', 'serviceName', 'priceDzd', 'durationMin',
+            'date', 'startMin', 'endMin', 'step', 'cells', 'startAt', 'status', 'reviewed', 'createdAt', 'updatedAt',
+            'rescheduledFrom'])
+        && canBook(request.resource.data);
+      allow update: if signedIn() && (
+        (approvedBarber() && resource.data.ownerId == request.auth.uid
+          && changed().hasOnly(['status', 'updatedAt'])
+          && request.resource.data.status in ['confirmed', 'rejected', 'completed', 'no_show', 'cancelled'])
+        || (resource.data.customerId == request.auth.uid && (
+            (changed().hasOnly(['status', 'updatedAt']) && request.resource.data.status == 'cancelled'
+              && resource.data.status in ['pending', 'confirmed'])
+            || (changed().hasOnly(['reviewed', 'updatedAt']) && resource.data.status == 'completed')))
+      );
+      allow delete: if false;
+    }
+
+    function lockValid(id, l) {
+      let ap = getAfter(/databases/$(database)/documents/appointments/$(l.appointmentId)).data;
+      return l.keys().hasOnly(['appointmentId', 'shopId', 'staffId', 'date', 'startMin'])
+        && id == l.staffId + '_' + l.date + '_' + string(l.startMin)
+        && ap.customerId == request.auth.uid
+        && ap.shopId == l.shopId && ap.staffId == l.staffId && ap.date == l.date
+        && l.startMin >= ap.startMin && l.startMin < ap.startMin + ap.cells * ap.step
+        && (l.startMin - ap.startMin) % ap.step == 0;
+    }
+    match /slotLocks/{lockId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && lockValid(lockId, request.resource.data);
+      allow delete: if signedIn()
+        && (get(/databases/$(database)/documents/appointments/$(resource.data.appointmentId)).data.customerId == request.auth.uid
+            || (approvedBarber() && get(/databases/$(database)/documents/appointments/$(resource.data.appointmentId)).data.ownerId == request.auth.uid))
+        && getAfter(/databases/$(database)/documents/appointments/$(resource.data.appointmentId)).data.status in ['cancelled', 'rejected'];
+      allow update: if false;
+    }
+  }
+}
